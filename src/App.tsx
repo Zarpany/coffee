@@ -34,6 +34,19 @@ interface InsumoCompra {
   nombre: string;
   emoji: string;
   precio: number;
+  fondo: string | null;   // hex de la tabla `colores` (opcional: solo si el insumo tiene color_id)
+  acento: string | null;
+}
+
+interface InsumoEspecial {
+  clave: string;
+  nombre: string;
+  emoji: string;
+  precio: number;               // total pagado en la ultima compra
+  rendimiento_compra: number | null; // unidades que trajo esa ultima compra
+  stock: number;
+  fondo: string | null;
+  acento: string | null;
 }
 
 interface VentaLog {
@@ -66,11 +79,8 @@ interface Balance {
   balance_real: number;
 }
 
-// ─── Static Data (solo lo que NO puede salir de la base: el modal de pan es
-// un caso especial con cantidad y precio variables, distinto a los insumos
-// de precio fijo que ya vienen de productos.php como insumos_compra) ────────
-const PAN_QTY_OPTIONS    = [20, 22, 24, 26];
-const PAN_PRICE_OPTIONS  = [10000, 11000, 12000, 13000, 14000];
+// ─── Static Data ────────────────────────────────────────────────────────────
+const soloDigitos = (v: string) => v.replace(/\D/g, "").slice(0, 7);
 
 // Color de respaldo si un producto no tiene color_id asignado en la base
 // (fondo/acento vienen NULL de productos.php en ese caso)
@@ -103,16 +113,23 @@ export default function App() {
   const [tab, setTab]           = useState<"ventas" | "compras">("ventas");
   const [multiplier, setMult]   = useState("");
   const [showEnd, setShowEnd]   = useState(false);
-  const [showPanBatch, setShowPanBatch] = useState(false);
-  const [panBatchQty,  setPanBatchQty]  = useState(20);
-  const [panBatchPrice, setPanBatchPrice] = useState(10000);
+  // Compra "especial" (pan, pastel...): la persona escribe cuanto gasto y cuantas unidades trajo
+  const [loteSel, setLoteSel]     = useState<InsumoEspecial | null>(null);
+  const [loteGasto, setLoteGasto] = useState("");
+  const [loteCant, setLoteCant]   = useState("");
+  const [showStats, setShowStats] = useState(false);
   const [customAmount, setCustom] = useState("");
+  // Panel lateral para borrar ventas y compras de la jornada en curso
+  const [showEdit, setShowEdit] = useState(false);
+  const [editTab, setEditTab]   = useState<"ventas" | "compras">("ventas");
+  const [confirmDel, setConfirmDel] = useState<string | null>(null); // "venta-12" / "compra-7"
   const [flash, setFlash] = useState<{ msg: string; positive: boolean } | null>(null);
 
   // ── Datos que antes vivían en localStorage / memoria, ahora vienen del backend ──
   const [productos, setProductos] = useState<ProductoApi[]>([]);
   const [inventario, setInventario] = useState<InventarioItem[]>([]);
   const [insumosCompra, setInsumosCompra] = useState<InsumoCompra[]>([]);
+  const [especiales, setEspeciales] = useState<InsumoEspecial[]>([]);
   const [ventasHoy, setVentasHoy] = useState<VentaLog[]>([]);
   const [comprasHoy, setComprasHoy] = useState<CompraLog[]>([]);
   const [balance, setBalance] = useState<Balance | null>(null);
@@ -126,13 +143,14 @@ export default function App() {
     try {
       setError(null);
       const [catalogo, hist, bal] = await Promise.all([
-        apiGet<{ productos: ProductoApi[]; inventario: InventarioItem[]; insumos_compra: InsumoCompra[] }>("productos.php"),
+        apiGet<{ productos: ProductoApi[]; inventario: InventarioItem[]; insumos_compra: InsumoCompra[]; insumos_especiales: InsumoEspecial[] }>("productos.php"),
         apiGet<{ ventas: VentaLog[]; compras: CompraLog[] }>("historial.php"),
         apiGet<Balance>("balance.php"),
       ]);
       setProductos(catalogo.productos);
       setInventario(catalogo.inventario);
       setInsumosCompra(catalogo.insumos_compra ?? []);
+      setEspeciales(catalogo.insumos_especiales ?? []);
       setVentasHoy(hist.ventas);
       setComprasHoy(hist.compras);
       setBalance(bal);
@@ -151,8 +169,6 @@ export default function App() {
   const unitCosts: Record<string, number> = {};
   productos.forEach(p => { unitCosts[p.clave] = p.costo_unitario; });
 
-  const stockPorClave: Record<string, number> = {};
-  inventario.forEach(i => { stockPorClave[i.clave] = i.stock_actual; });
 
   // ─── Actions ───────────────────────────────────────────────────────────────
   const triggerFlash = (msg: string, positive: boolean) => {
@@ -187,19 +203,26 @@ export default function App() {
     }
   };
 
-  const handlePanBatch = async () => {
+  const gastoNum = parseInt(loteGasto || "0", 10);
+  const cantNum  = parseInt(loteCant  || "0", 10);
+
+  const abrirLote = (e: InsumoEspecial) => { setLoteSel(e); setLoteGasto(""); setLoteCant(""); };
+  const cerrarLote = () => setLoteSel(null);
+
+  const handleLote = async () => {
+    if (!loteSel || gastoNum <= 0 || cantNum <= 0) return;
     try {
       await apiPost("comprar.php", {
-        producto_clave: "lote_pan",
-        cantidad: panBatchQty,
-        monto_total: panBatchPrice,
-        descripcion: `Pan ×${panBatchQty}`,
+        producto_clave: loteSel.clave,
+        cantidad: cantNum,
+        monto_total: gastoNum,
+        descripcion: `${loteSel.nombre} ×${cantNum}`,
       });
-      triggerFlash(`🥐 −${fmt(panBatchPrice)}`, false);
-      setShowPanBatch(false);
+      triggerFlash(`${loteSel.emoji} −${fmt(gastoNum)}`, false);
+      cerrarLote();
       await refreshAll();
     } catch (e) {
-      triggerFlash(e instanceof Error ? e.message : "Error al comprar pan", false);
+      triggerFlash(e instanceof Error ? e.message : "Error al registrar la compra", false);
     }
   };
 
@@ -209,6 +232,20 @@ export default function App() {
     await handlePurchase(null, val, "💸", "Otro gasto");
     setCustom("");
   };
+
+  const handleAnular = async (tipo: "venta" | "compra", id: number) => {
+    try {
+      await apiPost("anular.php", { tipo, id });
+      triggerFlash(tipo === "venta" ? "Venta borrada" : "Compra borrada", false);
+      await refreshAll();
+    } catch (e) {
+      triggerFlash(e instanceof Error ? e.message : "No se pudo borrar", false);
+    } finally {
+      setConfirmDel(null);
+    }
+  };
+
+  const closeEdit = () => { setShowEdit(false); setConfirmDel(null); };
 
   const handleNewDay = async () => {
     try {
@@ -260,7 +297,7 @@ export default function App() {
             <div className="debt-badge">⚠ Deuda anterior {fmt(carryDebt)}</div>
           )}
         </div>
-        <button className="history-btn" title="Historial (próximamente)">🕐</button>
+        <button className="history-btn" title="Estadísticas y cuentas" onClick={() => setShowStats(true)}>🕐</button>
       </header>
 
       {/* ── Tabs ── */}
@@ -347,26 +384,36 @@ export default function App() {
           <p className="card-label" style={{ marginBottom: 0 }}>Insumos recurrentes</p>
 
           <div className="grid-2">
-            {/* Pan batch — full width */}
-            <button className="purchase-btn purchase-btn-pan-batch" onClick={() => setShowPanBatch(true)}>
-              <span className="purchase-btn-emoji">🥐</span>
-              <div className="purchase-btn-pan-batch-info">
-                <span className="purchase-btn-pan-batch-title">Compra de Pan</span>
-                <span className="purchase-btn-pan-batch-sub">
-                  20–26 unidades · stock actual {stockPorClave["pan"] ?? 0}
-                </span>
-              </div>
-              <span className="purchase-btn-pan-batch-arrow">›</span>
-            </button>
+            {/* Compras especiales (productos.especial = 1): se escribe cuanto se gasto y cuantas unidades trajo */}
+            {especiales.map(e => (
+              <button key={e.clave} className="purchase-btn purchase-btn-pan-batch"
+                style={e.fondo && e.acento
+                  ? { background: e.fondo, borderColor: `color-mix(in srgb, ${e.acento} 25%, transparent)` }
+                  : undefined}
+                onClick={() => abrirLote(e)}>
+                <span className="purchase-btn-emoji">{e.emoji}</span>
+                <div className="purchase-btn-pan-batch-info">
+                  <span className="purchase-btn-pan-batch-title">{e.nombre}</span>
+                  <span className="purchase-btn-pan-batch-sub">
+                    stock {e.stock}
+                    {e.rendimiento_compra ? ` · última: ${e.rendimiento_compra} por ${fmt(e.precio)}` : ""}
+                  </span>
+                </div>
+                <span className="purchase-btn-pan-batch-arrow">›</span>
+              </button>
+            ))}
 
             {/* Insumos de compra (vienen de la base — agregar uno nuevo en
                 la tabla `productos` con tipo='compra' lo hace aparecer aquí
                 automáticamente, sin tocar este archivo) */}
             {insumosCompra.map(p => (
               <button key={p.clave} className="purchase-btn"
+                style={p.fondo && p.acento
+                  ? { background: p.fondo, borderColor: `color-mix(in srgb, ${p.acento} 25%, transparent)` }
+                  : undefined}
                 onClick={() => handlePurchase(p.clave, p.precio, p.emoji)}>
                 <span className="purchase-btn-emoji">{p.emoji}</span>
-                <span className="purchase-btn-label">{p.nombre}</span>
+                <span className="purchase-btn-label" style={p.acento ? { color: p.acento } : undefined}>{p.nombre}</span>
                 <span className="purchase-btn-price">−{fmt(p.precio)}</span>
               </button>
             ))}
@@ -417,50 +464,43 @@ export default function App() {
         </div>
       )}
 
-      {/* ════════════════ PAN BATCH MODAL ════════════════ */}
-      {showPanBatch && (
-        <div className="pan-modal-backdrop" onClick={() => setShowPanBatch(false)}>
+      {/* ════════════════ MODAL DE COMPRA ESPECIAL (pan, pastel...) ════════════════ */}
+      {loteSel && (
+        <div className="pan-modal-backdrop" onClick={cerrarLote}>
           <div className="pan-modal" onClick={e => e.stopPropagation()}>
-            <p className="pan-modal-title">🥐 Compra de Pan</p>
+            <p className="pan-modal-title">{loteSel.emoji} {loteSel.nombre}</p>
 
-            <div>
-              <p className="pill-group-label">Cantidad de panes</p>
-              <div className="pill-group">
-                {PAN_QTY_OPTIONS.map(n => (
-                  <button key={n} className={`pill ${panBatchQty === n ? "active" : ""}`}
-                    onClick={() => setPanBatchQty(n)}>
-                    {n} panes
-                  </button>
-                ))}
-              </div>
-            </div>
+            <label className="lote-field">
+              <span className="pill-group-label">¿Cuánto gastaste?</span>
+              <input className="lote-input" inputMode="numeric" placeholder="$0" autoFocus
+                value={loteGasto ? `$${parseInt(loteGasto, 10).toLocaleString("es-CL")}` : ""}
+                onChange={e => setLoteGasto(soloDigitos(e.target.value))} />
+            </label>
 
-            <div>
-              <p className="pill-group-label">Precio del lote</p>
-              <div className="pill-group">
-                {PAN_PRICE_OPTIONS.map(p => (
-                  <button key={p} className={`pill ${panBatchPrice === p ? "active" : ""}`}
-                    onClick={() => setPanBatchPrice(p)}>
-                    {fmt(p)}
-                  </button>
-                ))}
-              </div>
-            </div>
+            <label className="lote-field">
+              <span className="pill-group-label">¿Cuántas unidades trajo?</span>
+              <input className="lote-input" inputMode="numeric" placeholder="0"
+                value={loteCant}
+                onChange={e => setLoteCant(soloDigitos(e.target.value))} />
+            </label>
 
             <div className="pan-cost-preview">
-              <span className="pan-cost-preview-label">Costo por unidad</span>
+              <span className="pan-cost-preview-label">Costo por unidad (estimado)</span>
               <span className="pan-cost-preview-value">
-                {fmt(Math.round(panBatchPrice / panBatchQty))} / pan
+                {gastoNum > 0 && cantNum > 0 ? `${fmt(Math.round(gastoNum / cantNum))} c/u` : "-"}
               </span>
             </div>
 
-            <button className="pan-confirm-btn" onClick={handlePanBatch}>
-              ✓ Registrar {panBatchQty} panes por {fmt(panBatchPrice)}
+            <button className="pan-confirm-btn" disabled={gastoNum <= 0 || cantNum <= 0} onClick={handleLote}>
+              ✓ Registrar {cantNum > 0 ? cantNum : ""} por {fmt(gastoNum)}
             </button>
-            <button className="pan-cancel-btn" onClick={() => setShowPanBatch(false)}>Cancelar</button>
+            <button className="pan-cancel-btn" onClick={cerrarLote}>Cancelar</button>
           </div>
         </div>
       )}
+
+      {/* ════════════════ ESTADÍSTICAS (botón del reloj) ════════════════ */}
+      {showStats && <Estadisticas onClose={() => setShowStats(false)} />}
 
       {/* ════════════════ END OF DAY MODAL ════════════════ */}
       {showEnd && (
@@ -528,11 +568,99 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* ════════════════ BOTÓN LATERAL + PANEL PARA BORRAR MOVIMIENTOS ════════════════ */}
+      <button className="edit-fab" onClick={() => setShowEdit(true)} aria-label="Editar ventas y compras">
+        <span className="edit-fab-icon">✎</span>
+        <span className="edit-fab-text">Editar</span>
+      </button>
+
+      {showEdit && (
+        <div className="drawer-backdrop" onClick={closeEdit}>
+          <aside className="drawer" onClick={e => e.stopPropagation()}>
+            <div className="drawer-head">
+              <p className="drawer-title">Movimientos de la jornada</p>
+              <button className="drawer-close" onClick={closeEdit} aria-label="Cerrar">✕</button>
+            </div>
+
+            <div className="drawer-tabs">
+              <button className={`drawer-tab ${editTab === "ventas" ? "active" : ""}`}
+                onClick={() => { setEditTab("ventas"); setConfirmDel(null); }}>
+                Ventas ({ventasHoy.length})
+              </button>
+              <button className={`drawer-tab ${editTab === "compras" ? "active" : ""}`}
+                onClick={() => { setEditTab("compras"); setConfirmDel(null); }}>
+                Compras ({comprasHoy.length})
+              </button>
+            </div>
+
+            <div className="drawer-list">
+              {editTab === "ventas" && ventasHoy.length === 0 && (
+                <p className="drawer-empty">No hay ventas en esta jornada.</p>
+              )}
+              {editTab === "compras" && comprasHoy.length === 0 && (
+                <p className="drawer-empty">No hay compras en esta jornada.</p>
+              )}
+
+              {editTab === "ventas" && ventasHoy.map(v => (
+                <MovRow key={`venta-${v.id}`}
+                  emoji={v.emoji}
+                  titulo={`${v.producto}${v.cantidad > 1 ? ` ×${v.cantidad}` : ""}`}
+                  monto={`+${fmt(v.monto_total)}`}
+                  positivo
+                  confirmando={confirmDel === `venta-${v.id}`}
+                  onAsk={() => setConfirmDel(`venta-${v.id}`)}
+                  onCancel={() => setConfirmDel(null)}
+                  onConfirm={() => handleAnular("venta", v.id)} />
+              ))}
+
+              {editTab === "compras" && comprasHoy.map(c => (
+                <MovRow key={`compra-${c.id}`}
+                  emoji={c.emoji ?? "💸"}
+                  titulo={c.descripcion ?? c.producto ?? "Compra"}
+                  monto={`−${fmt(c.monto_total)}`}
+                  positivo={false}
+                  confirmando={confirmDel === `compra-${c.id}`}
+                  onAsk={() => setConfirmDel(`compra-${c.id}`)}
+                  onCancel={() => setConfirmDel(null)}
+                  onConfirm={() => handleAnular("compra", c.id)} />
+              ))}
+            </div>
+
+            <p className="drawer-note">
+              Al borrar, el stock vuelve a como estaba antes. Solo se pueden borrar movimientos de la jornada actual.
+            </p>
+          </aside>
+        </div>
+      )}
     </div>
   );
 }
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
+
+function MovRow({ emoji, titulo, monto, positivo, confirmando, onAsk, onCancel, onConfirm }: {
+  emoji: string; titulo: string; monto: string; positivo: boolean;
+  confirmando: boolean; onAsk: () => void; onCancel: () => void; onConfirm: () => void;
+}) {
+  return (
+    <div className={`mov-row ${confirmando ? "confirming" : ""}`}>
+      <span className="mov-row-emoji">{emoji}</span>
+      <div className="mov-row-info">
+        <span className="mov-row-title">{titulo}</span>
+        <span className="mov-row-amount" style={{ color: positivo ? "var(--color-green)" : "var(--color-red)" }}>{monto}</span>
+      </div>
+      {confirmando ? (
+        <div className="mov-row-confirm">
+          <button className="mov-btn mov-btn-yes" onClick={onConfirm}>Borrar</button>
+          <button className="mov-btn mov-btn-no" onClick={onCancel}>No</button>
+        </div>
+      ) : (
+        <button className="mov-row-trash" onClick={onAsk} aria-label="Borrar">🗑</button>
+      )}
+    </div>
+  );
+}
 
 function ProductBtn({ item, multiplier, unitCost, onTap }: {
   item: ProductoApi; multiplier: string; unitCost: number; onTap: (i: ProductoApi) => void;
@@ -604,6 +732,181 @@ function NumPad({ value, onChange, onConfirm }: {
       <button className="numpad-confirm" disabled={!value} onClick={onConfirm}>
         ➕ Registrar gasto
       </button>
+    </div>
+  );
+}
+
+// ─── Estadísticas ─────────────────────────────────────────────────────────────
+interface Jornada {
+  id: number; fecha: string; total_ventas: number; total_compras: number;
+  ganancia_dia: number; balance_real: number; deuda_resultante: number;
+}
+interface ProdStat { clave: string; nombre: string; emoji: string; unidades: number; ingresos: number; }
+interface EstadResp {
+  mes: string;
+  meses: string[];
+  resumen: {
+    jornadas: number; ventas: number; compras: number; ganancia: number; margen_pct: number;
+    promedio_ventas: number; promedio_ganancia: number; jornadas_perdida: number;
+    mejor: { fecha: string; ganancia: number } | null;
+    peor:  { fecha: string; ganancia: number } | null;
+  };
+  jornadas: Jornada[];
+  productos: ProdStat[];
+  historico: { jornadas: number; ventas: number; compras: number; ganancia: number };
+}
+
+const nombreMes = (m: string) => {
+  const [y, mo] = m.split("-").map(Number);
+  const t = new Date(y, mo - 1, 1).toLocaleDateString("es-CO", { month: "long", year: "numeric" });
+  return t.charAt(0).toUpperCase() + t.slice(1);
+};
+const fechaCorta = (f: string) => {
+  const [y, mo, d] = f.split("-").map(Number);
+  return new Date(y, mo - 1, d).toLocaleDateString("es-CO", { weekday: "short", day: "numeric", month: "short" });
+};
+const colorSigno = (n: number) => (n >= 0 ? "var(--color-green)" : "var(--color-red)");
+
+function Estadisticas({ onClose }: { onClose: () => void }) {
+  const [mes, setMes]         = useState<string | null>(null);
+  const [data, setData]       = useState<EstadResp | null>(null);
+  const [cargando, setCargando] = useState(true);
+  const [err, setErr]         = useState<string | null>(null);
+  const [orden, setOrden]     = useState<"menos" | "mas">("menos");
+
+  useEffect(() => {
+    let vivo = true;
+    setCargando(true);
+    setErr(null);
+    apiPost<EstadResp>("estadisticas.php", mes ? { mes } : {})
+      .then(d => { if (vivo) setData(d); })
+      .catch(e => { if (vivo) setErr(e instanceof Error ? e.message : "Error al cargar"); })
+      .finally(() => { if (vivo) setCargando(false); });
+    return () => { vivo = false; };
+  }, [mes]);
+
+  const idx = data ? data.meses.indexOf(data.mes) : -1;
+  const hayAnterior = !!data && idx >= 0 && idx < data.meses.length - 1;
+  const haySiguiente = !!data && idx > 0;
+  const irMes = (delta: number) => { if (data) setMes(data.meses[idx + delta]); };
+
+  const productos = data ? (orden === "menos" ? data.productos : [...data.productos].reverse()) : [];
+  const maxUnid = data ? Math.max(1, ...data.productos.map(p => p.unidades)) : 1;
+  const maxGan  = data ? Math.max(1, ...data.jornadas.map(j => Math.abs(j.ganancia_dia))) : 1;
+  const r = data?.resumen;
+
+  return (
+    <div className="stats-screen">
+      <div className="stats-head">
+        <p className="stats-title">📊 Estadísticas</p>
+        <button className="drawer-close" onClick={onClose} aria-label="Cerrar">✕</button>
+      </div>
+
+      {err && <p className="stats-empty" style={{ color: "var(--color-red)" }}>⚠ {err}</p>}
+
+      {data && (
+        <>
+          <div className="stats-month">
+            <button className="stats-month-btn" disabled={!hayAnterior} onClick={() => irMes(1)}>‹</button>
+            <span className="stats-month-label">{nombreMes(data.mes)}</span>
+            <button className="stats-month-btn" disabled={!haySiguiente} onClick={() => irMes(-1)}>›</button>
+          </div>
+
+          <div className="stats-cards">
+            <div className="stats-card">
+              <span className="stats-card-label">Ventas</span>
+              <span className="stats-card-value" style={{ color: "var(--color-amber)" }}>{fmt(r!.ventas)}</span>
+            </div>
+            <div className="stats-card">
+              <span className="stats-card-label">Compras</span>
+              <span className="stats-card-value" style={{ color: "var(--color-red)" }}>{fmt(r!.compras)}</span>
+            </div>
+            <div className="stats-card">
+              <span className="stats-card-label">Ganancia</span>
+              <span className="stats-card-value" style={{ color: colorSigno(r!.ganancia) }}>{fmt(r!.ganancia)}</span>
+            </div>
+            <div className="stats-card">
+              <span className="stats-card-label">Margen</span>
+              <span className="stats-card-value" style={{ color: colorSigno(r!.margen_pct) }}>
+                {String(r!.margen_pct).replace(".", ",")}%
+              </span>
+            </div>
+          </div>
+
+          {r!.jornadas > 0 && (
+            <div className="stats-section">
+              <p className="stats-line">
+                {r!.jornadas} jornada{r!.jornadas === 1 ? "" : "s"} · promedio {fmt(r!.promedio_ventas)} en ventas y{" "}
+                <b style={{ color: colorSigno(r!.promedio_ganancia) }}>{fmt(r!.promedio_ganancia)}</b> de ganancia
+              </p>
+              {r!.mejor && r!.peor && (
+                <p className="stats-line">
+                  Mejor: {fechaCorta(r!.mejor.fecha)} ({fmt(r!.mejor.ganancia)}) · Peor: {fechaCorta(r!.peor.fecha)} ({fmt(r!.peor.ganancia)})
+                  {r!.jornadas_perdida > 0 ? ` · ${r!.jornadas_perdida} en pérdida` : ""}
+                </p>
+              )}
+            </div>
+          )}
+
+          <div className="stats-section">
+            <p className="stats-section-title">Ganancias por jornada</p>
+            {data.jornadas.length === 0 ? (
+              <p className="stats-empty">No hay jornadas cerradas en este mes.</p>
+            ) : (
+              <div className="stats-table">
+                <div className="stats-row stats-row-head">
+                  <span>Día</span><span>Ventas</span><span>Compras</span><span>Ganancia</span>
+                </div>
+                {data.jornadas.map(j => (
+                  <div key={j.id} className="stats-row-wrap">
+                    <div className="stats-row">
+                      <span>{fechaCorta(j.fecha)}</span>
+                      <span>{fmt(j.total_ventas)}</span>
+                      <span>{fmt(j.total_compras)}</span>
+                      <span style={{ color: colorSigno(j.ganancia_dia), fontWeight: 800 }}>{fmt(j.ganancia_dia)}</span>
+                    </div>
+                    <div className="stats-bar">
+                      <i style={{ width: `${(Math.abs(j.ganancia_dia) / maxGan) * 100}%`, background: colorSigno(j.ganancia_dia) }} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="stats-section">
+            <p className="stats-section-title">Productos en el mes</p>
+            <div className="stats-seg">
+              <button className={`stats-seg-btn ${orden === "menos" ? "active" : ""}`} onClick={() => setOrden("menos")}>Menos vendidos</button>
+              <button className={`stats-seg-btn ${orden === "mas" ? "active" : ""}`} onClick={() => setOrden("mas")}>Más vendidos</button>
+            </div>
+            <div className="stats-table">
+              <div className="stats-row stats-row-prod stats-row-head">
+                <span>Producto</span><span>Unid.</span><span>Ingresos</span>
+              </div>
+              {productos.map(p => (
+                <div key={p.clave} className="stats-row-wrap">
+                  <div className="stats-row stats-row-prod">
+                    <span>{p.emoji} {p.nombre}</span>
+                    <span style={{ fontWeight: 800, color: p.unidades === 0 ? "var(--color-red)" : undefined }}>{p.unidades}</span>
+                    <span>{fmt(p.ingresos)}</span>
+                  </div>
+                  <div className="stats-bar">
+                    <i style={{ width: `${(p.unidades / maxUnid) * 100}%`, background: "var(--color-amber)" }} />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <p className="stats-note">
+            Las ganancias cuentan solo jornadas cerradas. Los productos incluyen también las ventas de la jornada en curso.
+            Histórico: {data.historico.jornadas} jornadas, ganancia {fmt(data.historico.ganancia)}.
+          </p>
+        </>
+      )}
+
+      {cargando && !data && <p className="stats-empty">Cargando…</p>}
     </div>
   );
 }
